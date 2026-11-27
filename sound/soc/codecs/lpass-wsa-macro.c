@@ -6,6 +6,7 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/clk.h>
 #include <linux/of_clk.h>
@@ -281,6 +282,28 @@
 #define NUM_INTERPOLATORS 2
 #define WSA_NUM_CLKS_MAX	5
 #define WSA_MACRO_MCLK_FREQ 19200000
+
+/*
+ * The VA macro's frame counter, which this macro restarts when fs_sync_va is set. The two
+ * macros count frames from the same master clock, each with its own counter: the phase
+ * between their frames is the time between the two counters' starts, which changes at
+ * every power-up (by up to a frame). With fs_sync_va, this macro restarts the VA counter
+ * right before starting its own, with interrupts off, so the phase is the same every time.
+ * Restarting the VA counter disturbs a VA capture that is already running: set it only
+ * when playback powers up before capture starts (e.g. a full-duplex engine that prepares
+ * both before starting either).
+ */
+#define WSA_VA_MCLK_CONTROL	0x0000
+#define WSA_VA_MCLK_EN		BIT(0)
+#define WSA_VA_FS_CNT_CONTROL	0x0004
+#define WSA_VA_FS_CONTROL_EN	BIT(0)
+#define WSA_VA_FS_COUNTER_CLR	BIT(1)
+
+static bool fs_sync_va;
+module_param(fs_sync_va, bool, 0644);
+MODULE_PARM_DESC(fs_sync_va,
+		 "Restart the VA macro's frame counter with this macro's, so their frames keep the same phase at every power-up (disturbs a running VA capture)");
+
 #define WSA_MACRO_MUX_CFG_OFFSET 0x8
 #define WSA_MACRO_MUX_CFG1_OFFSET 0x4
 #define WSA_MACRO_RX_PATH_OFFSET 0x80
@@ -421,6 +444,7 @@ struct wsa_macro {
 	struct clk *macro;
 	struct clk *dcodec;
 	struct clk *fsgen;
+	void __iomem *va_base;	/* VA macro registers, for fs_sync_va */
 	struct clk_hw hw;
 };
 #define to_wsa_macro(_hw) container_of(_hw, struct wsa_macro, hw)
@@ -1421,6 +1445,57 @@ static struct snd_soc_dai_driver wsa_macro_dai[] = {
 	},
 };
 
+/* start this macro's frame counter right after restarting the VA macro's (fs_sync_va) */
+static void wsa_macro_fs_cnt_start(struct wsa_macro *wsa)
+{
+	bool sync = fs_sync_va && wsa->va_base;
+	unsigned long flags;
+	u32 va_fs = 0;
+
+	/* only a running VA counter: VA MCLK on and its counter enabled */
+	if (sync && !(readl(wsa->va_base + WSA_VA_MCLK_CONTROL) & WSA_VA_MCLK_EN))
+		sync = false;
+	if (sync) {
+		va_fs = readl(wsa->va_base + WSA_VA_FS_CNT_CONTROL);
+		if (!(va_fs & WSA_VA_FS_CONTROL_EN))
+			sync = false;
+	}
+	if (!sync) {
+		regmap_update_bits(wsa->regmap, CDC_WSA_CLK_RST_CTRL_FS_CNT_CONTROL,
+				   CDC_WSA_FS_CNT_EN_MASK, CDC_WSA_FS_CNT_ENABLE);
+		return;
+	}
+
+	/* hard: no out-of-band (EVL) interrupt between the writes either */
+	flags = hard_local_irq_save();
+	writel(va_fs | WSA_VA_FS_COUNTER_CLR, wsa->va_base + WSA_VA_FS_CNT_CONTROL);
+	writel(va_fs & ~WSA_VA_FS_COUNTER_CLR, wsa->va_base + WSA_VA_FS_CNT_CONTROL);
+	regmap_update_bits(wsa->regmap, CDC_WSA_CLK_RST_CTRL_FS_CNT_CONTROL,
+			   CDC_WSA_FS_CNT_EN_MASK, CDC_WSA_FS_CNT_ENABLE);
+	hard_local_irq_restore(flags);
+}
+
+/*
+ * Map the registers of the VA macro, which provides fsgen, for fs_sync_va. They are the VA
+ * driver's, so they are not requested here.
+ */
+static void wsa_macro_map_va(struct wsa_macro *wsa, struct device *dev)
+{
+	struct of_phandle_args args;
+	struct resource res;
+	int idx;
+
+	idx = of_property_match_string(dev->of_node, "clock-names", "fsgen");
+	if (idx >= 0 &&
+	    !of_parse_phandle_with_args(dev->of_node, "clocks", "#clock-cells", idx, &args)) {
+		if (!of_address_to_resource(args.np, 0, &res))
+			wsa->va_base = devm_ioremap(dev, res.start, resource_size(&res));
+		of_node_put(args.np);
+	}
+	if (!wsa->va_base)
+		dev_info(dev, "VA macro registers not found: fs_sync_va does nothing\n");
+}
+
 static void wsa_macro_mclk_enable(struct wsa_macro *wsa, bool mclk_enable)
 {
 	struct regmap *regmap = wsa->regmap;
@@ -1435,10 +1510,7 @@ static void wsa_macro_mclk_enable(struct wsa_macro *wsa, bool mclk_enable)
 					   CDC_WSA_CLK_RST_CTRL_MCLK_CONTROL,
 					   CDC_WSA_MCLK_EN_MASK,
 					   CDC_WSA_MCLK_ENABLE);
-			regmap_update_bits(regmap,
-					   CDC_WSA_CLK_RST_CTRL_FS_CNT_CONTROL,
-					   CDC_WSA_FS_CNT_EN_MASK,
-					   CDC_WSA_FS_CNT_ENABLE);
+			wsa_macro_fs_cnt_start(wsa);
 		}
 		wsa->wsa_mclk_users++;
 	} else {
@@ -2820,6 +2892,8 @@ static int wsa_macro_probe(struct platform_device *pdev)
 	wsa->fsgen = devm_clk_get(dev, "fsgen");
 	if (IS_ERR(wsa->fsgen))
 		return dev_err_probe(dev, PTR_ERR(wsa->fsgen), "unable to get fsgen clock\n");
+
+	wsa_macro_map_va(wsa, dev);
 
 	base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(base))
