@@ -46,6 +46,9 @@ struct qcom_glink_smem {
 	struct mbox_chan *mbox_chan;
 
 	u32 remote_pid;
+
+	/* one reader of the rx fifo at a time, see qcom_glink_smem_intr() */
+	spinlock_t rx_lock;
 };
 
 struct glink_smem_pipe {
@@ -206,7 +209,15 @@ static irqreturn_t qcom_glink_smem_intr(int irq, void *data)
 {
 	struct qcom_glink_smem *smem = data;
 
+	/*
+	 * With the IRQ pipeline, the in-band replay of an interrupt that
+	 * enable_irq() resends does not wait for an occurrence of the same
+	 * interrupt handled on another CPU, so this handler can run on two
+	 * CPUs at once. qcom_glink_native_rx() is not reentrant.
+	 */
+	spin_lock(&smem->rx_lock);
 	qcom_glink_native_rx(smem->glink);
+	spin_unlock(&smem->rx_lock);
 
 	return IRQ_HANDLED;
 }
@@ -236,6 +247,7 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 		return ERR_PTR(-ENOMEM);
 
 	dev = &smem->dev;
+	spin_lock_init(&smem->rx_lock);
 
 	dev->parent = parent;
 	dev->of_node = node;
