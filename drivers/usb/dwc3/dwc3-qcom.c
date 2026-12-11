@@ -601,6 +601,15 @@ static void dwc3_qcom_run_stop_notifier(struct dwc3 *dwc, bool is_on)
 	if (!is_on)
 		return;
 
+	/*
+	 * Only in the device role. With a role switch and no cable attached the
+	 * role is none and the override must stay clear: if it were set here, the
+	 * role change to device when the cable arrives would find it already set,
+	 * the controller would see no VBUS change and never connect.
+	 */
+	if (qcom->current_role != USB_ROLE_DEVICE)
+		return;
+
 	dwc3_qcom_vbus_override_enable(qcom, true);
 	pm_runtime_mark_last_busy(qcom->dev);
 }
